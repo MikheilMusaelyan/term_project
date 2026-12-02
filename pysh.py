@@ -94,15 +94,18 @@ class JobRunner:
                 record["started"] = time.monotonic()
 
             result = subprocess.run(
-                shlex.split(record["command"]),
-                capture_output=True,
-                text=True,
+                shlex.split(record["command"]), capture_output=True, text=True
             )
             output = result.stdout + result.stderr
             if not output:
                 output = "(no output)\n"
+            spot = self.store.pool.alloc(f"job{number}", max(len(output), 1))
+            if spot is None:
+                output = output[:10000] + "\n(output was shortened)\n"
+                spot = self.store.pool.alloc(f"job{number}", len(output))
             with self.store.lock:
                 self.store.fs.write(f"/logs/job{number}", output)
+            self.store.pool.free(f"job{number}")
 
             with self.ready:
                 record["state"] = "done"
@@ -227,6 +230,20 @@ class Shell:
                 self.poll_background()
                 for number, process in self.background.items():
                     print(f"[{number}] running {process.pid}")
+            elif command == "fg" and len(args) == 2:
+                number = int(args[1].lstrip("%"))
+                process = self.background.pop(number)
+                process.wait()
+            elif command == "bg" and len(args) == 2:
+                number = int(args[1].lstrip("%"))
+                if number in self.background:
+                    print(f"[{number}] running")
+            elif command == "kill" and len(args) == 2:
+                number = int(args[1].lstrip("%"))
+                process = self.background.pop(number)
+                process.terminate()
+                process.wait()
+                print(f"[{number}] terminated")
             elif command == "submit":
                 priority = 0
                 if len(args) > 2 and args[-1].isdigit():
@@ -276,6 +293,8 @@ class Shell:
             elif command == "save":
                 with self.lock:
                     self.fs.save(self.image)
+            elif command == "pipe":
+                self.run_pipe(line[4:].strip())
             else:
                 background = args[-1] == "&"
                 if background:
@@ -284,9 +303,31 @@ class Shell:
                     self.start_background(args)
                 else:
                     subprocess.run(args)
-        except (FSError, OSError, IndexError) as error:
+        except (FSError, OSError, IndexError, KeyError, ValueError) as error:
             print(f"error: {error}")
         return True
+
+    def run_pipe(self, text):
+        commands = [part.strip() for part in text.split("|")]
+        if len(commands) < 2:
+            print("usage: pipe command | command")
+            return
+        previous = None
+        processes = []
+        for index, command in enumerate(commands):
+            args = shlex.split(command)
+            last = index == len(commands) - 1
+            process = subprocess.Popen(
+                args,
+                stdin=previous.stdout if previous else None,
+                stdout=None if last else subprocess.PIPE,
+            )
+            if previous:
+                previous.stdout.close()
+            previous = process
+            processes.append(process)
+        for process in processes:
+            process.wait()
 
     def set_alias(self, args):
         if not args:
